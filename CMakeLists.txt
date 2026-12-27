@@ -144,6 +144,19 @@ else()
     message(STATUS "Making all symbols in the library visible.")
 endif()
 
+### Option (h): Unrolled sparse-dense loops
+# Uses fused unrolled C loops instead of per-nonzero BLAS calls for
+# sparse-dense operations (SpMM, sparse CG, and sparse SYR Gram updates).
+# Turning this OFF falls back to per-nonzero BLAS calls.
+option(USE_UNROLLED_SPARSE "Use fused unrolled loops for sparse-dense operations" ON)
+if (USE_UNROLLED_SPARSE)
+    message(STATUS "Will use fused unrolled sparse-dense loops.")
+    add_compile_definitions(USE_UNROLLED_SPARSE)
+else()
+    message(STATUS "Will use BLAS calls for sparse-dense loops.")
+    add_compile_definitions(NO_UNROLLED_SPARSE)
+endif()
+
 
 ### ------ Rest of the script is not meant to be user-configurable ----- ###
 

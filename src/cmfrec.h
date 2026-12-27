@@ -293,6 +293,21 @@ typedef void (*sig_t_)(int);
     #define tgelsd_ sgelsd_
 #endif
 
+/* Use explicit fma/fmaf only when hardware FMA is available; otherwise calling
+   libm fma()/fmaf() in portable builds prevents vectorization and slows loops
+   down substantially. */
+#if (!defined(USE_FLOAT) && defined(FP_FAST_FMA)) || \
+    (defined(USE_FLOAT) && defined(FP_FAST_FMAF)) || \
+    defined(__FMA__) || defined(__ARM_FEATURE_FMA)
+    #define fast_fma(a, b, c) fma_t((a), (b), (c))
+#else
+    #define fast_fma(a, b, c) ((a) * (b) + (c))
+#endif
+
+#if !defined(NO_UNROLLED_SPARSE) && !defined(USE_UNROLLED_SPARSE)
+    #define USE_UNROLLED_SPARSE
+#endif
+
 #ifndef isfinite
     #define isfinite(x) ((x) > (-HUGE_VAL_T) && (x) < HUGE_VAL_T)
 #endif
