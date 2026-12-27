@@ -368,6 +368,15 @@ if (force_openblas):
     from Cython.Distutils import build_ext
     build_ext_with_blas = build_ext
 
+no_unrolled_sparse = (("no-unrolled-sparse" in sys.argv)
+                      or ("-no-unrolled-sparse" in sys.argv)
+                      or ("--no-unrolled-sparse" in sys.argv))
+if no_unrolled_sparse:
+    sys.argv = [a for a in sys.argv if a not in ("no-unrolled-sparse", "-no-unrolled-sparse", "--no-unrolled-sparse")]
+_env_no_unrolled_sparse = os.environ.get('NO_UNROLLED_SPARSE')
+if _env_no_unrolled_sparse is not None and _env_no_unrolled_sparse.strip().lower() not in ("0", "false"):
+    no_unrolled_sparse = True
+
 setup(
     name  = "cmfrec",
     packages = ["cmfrec"],
@@ -396,7 +405,8 @@ setup(
                              ("USE_DOUBLE", None),
                              ("NDEBUG", None),
                              ("USE_FINDBLAS" if use_findblas else "NO_FINDBLAS", None),
-                             ("USE_BLAS_SYR" if use_findblas else "AVOID_BLAS_SYR", None)]
+                             ("USE_BLAS_SYR" if use_findblas else "AVOID_BLAS_SYR", None),
+                             ("NO_UNROLLED_SPARSE" if no_unrolled_sparse else "USE_UNROLLED_SPARSE", None)]
             ),
         Extension("cmfrec.wrapper_float",
             sources=["cmfrec/cfuns_float.pyx" if use_findblas else "cmfrec/cfuns_float_plusblas.pyx",
@@ -408,7 +418,8 @@ setup(
                              ("USE_FLOAT", None),
                              ("NDEBUG", None),
                              ("USE_FINDBLAS" if use_findblas else "NO_FINDBLAS", None),
-                             ("USE_BLAS_SYR" if use_findblas else "AVOID_BLAS_SYR", None)]
+                             ("USE_BLAS_SYR" if use_findblas else "AVOID_BLAS_SYR", None),
+                             ("NO_UNROLLED_SPARSE" if no_unrolled_sparse else "USE_UNROLLED_SPARSE", None)]
             ),
         ]
 )

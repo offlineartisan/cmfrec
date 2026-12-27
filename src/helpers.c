@@ -1131,9 +1131,56 @@ real_t sum_sq_div_w(real_t *restrict arr, real_t *restrict w, size_t n, bool com
     return res;
 }
 
-/* Fused 4-row and 1-row sparse-to-dense axpy helpers preserving left-to-right
-   accumulation order while reducing writes to the destination row and avoiding
-   per-nonzero BLAS call overhead. */
+#if defined(USE_UNROLLED_SPARSE) && !defined(NO_UNROLLED_SPARSE)
+
+/* Use 8-way row batching on architectures with 32 SIMD vector registers
+   (AVX-512 / ARM64) and 4-way on 16-register targets (AVX2 / SSE2) to avoid
+   register spills in dot-product and SYR loops. Overridable via
+   -DSPARSE_UNROLL_BATCH=4 or 8. */
+#ifndef SPARSE_UNROLL_BATCH
+    #if defined(__AVX512F__) || defined(__aarch64__) || defined(_M_ARM64)
+        #define SPARSE_UNROLL_BATCH 8
+    #else
+        #define SPARSE_UNROLL_BATCH 4
+    #endif
+#endif
+
+/* Fused multi-row and single-row sparse-to-dense axpy helpers preserving
+   left-to-right accumulation order while reducing writes to the destination
+   row and avoiding per-nonzero BLAS call overhead. */
+#if SPARSE_UNROLL_BATCH >= 8
+static inline void axpy_dense_row_8
+(
+    const int_t n,
+    const real_t a0, const real_t *x0,
+    const real_t a1, const real_t *x1,
+    const real_t a2, const real_t *x2,
+    const real_t a3, const real_t *x3,
+    const real_t a4, const real_t *x4,
+    const real_t a5, const real_t *x5,
+    const real_t a6, const real_t *x6,
+    const real_t a7, const real_t *x7,
+    real_t *restrict y
+)
+{
+    #if defined(_OPENMP) && _OPENMP >= 201307
+    #pragma omp simd
+    #endif
+    for (int_t j = 0; j < n; j++) {
+        real_t acc = y[j];
+        acc = fast_fma(a0, x0[j], acc);
+        acc = fast_fma(a1, x1[j], acc);
+        acc = fast_fma(a2, x2[j], acc);
+        acc = fast_fma(a3, x3[j], acc);
+        acc = fast_fma(a4, x4[j], acc);
+        acc = fast_fma(a5, x5[j], acc);
+        acc = fast_fma(a6, x6[j], acc);
+        acc = fast_fma(a7, x7[j], acc);
+        y[j] = acc;
+    }
+}
+#endif
+
 static inline void axpy_dense_row_4
 (
     const int_t n,
@@ -1144,12 +1191,15 @@ static inline void axpy_dense_row_4
     real_t *restrict y
 )
 {
+    #if defined(_OPENMP) && _OPENMP >= 201307
+    #pragma omp simd
+    #endif
     for (int_t j = 0; j < n; j++) {
         real_t acc = y[j];
-        acc += a0 * x0[j];
-        acc += a1 * x1[j];
-        acc += a2 * x2[j];
-        acc += a3 * x3[j];
+        acc = fast_fma(a0, x0[j], acc);
+        acc = fast_fma(a1, x1[j], acc);
+        acc = fast_fma(a2, x2[j], acc);
+        acc = fast_fma(a3, x3[j], acc);
         y[j] = acc;
     }
 }
@@ -1161,11 +1211,73 @@ static inline void axpy_dense_row_1
     real_t *restrict y
 )
 {
+    #if defined(_OPENMP) && _OPENMP >= 201307
+    #pragma omp simd
+    #endif
     for (int_t j = 0; j < n; j++)
-        y[j] += a0 * x0[j];
+        y[j] = fast_fma(a0, x0[j], y[j]);
 }
 
-/* Fused 4-row and 1-row dot product helpers sharing a single pass over p. */
+/* Fused multi-row and single-row dot product helpers sharing a single pass over p.
+   Note: Clang's loop vectorizer only recognizes += as a float reduction under
+   #pragma clang fp reassociate(on) and emits scalar code for explicit fma()
+   accumulators, so Clang uses += with fp contract(fast) while other compilers
+   use fast_fma() with OpenMP SIMD reduction. */
+#if SPARSE_UNROLL_BATCH >= 8
+static inline void dot_dense_row_8
+(
+    const int_t n,
+    const real_t *x0,
+    const real_t *x1,
+    const real_t *x2,
+    const real_t *x3,
+    const real_t *x4,
+    const real_t *x5,
+    const real_t *x6,
+    const real_t *x7,
+    const real_t *restrict p,
+    real_t *d0, real_t *d1, real_t *d2, real_t *d3,
+    real_t *d4, real_t *d5, real_t *d6, real_t *d7
+)
+{
+    #if defined(__clang__) && (defined(CLANG_FP_REASSOCIATE) || \
+        (!defined(__apple_build_version__) && __clang_major__ >= 12) || \
+        (defined(__apple_build_version__) && __clang_major__ >= 13))
+    #pragma clang fp reassociate(on)
+    #pragma clang fp contract(fast)
+    #endif
+    real_t s0 = 0., s1 = 0., s2 = 0., s3 = 0.;
+    real_t s4 = 0., s5 = 0., s6 = 0., s7 = 0.;
+    #if defined(_OPENMP) && _OPENMP >= 201307 && !defined(__clang__)
+    #pragma omp simd reduction(+:s0,s1,s2,s3,s4,s5,s6,s7)
+    #endif
+    for (int_t j = 0; j < n; j++) {
+        const real_t pj = p[j];
+        #if defined(__clang__)
+        s0 += x0[j] * pj;
+        s1 += x1[j] * pj;
+        s2 += x2[j] * pj;
+        s3 += x3[j] * pj;
+        s4 += x4[j] * pj;
+        s5 += x5[j] * pj;
+        s6 += x6[j] * pj;
+        s7 += x7[j] * pj;
+        #else
+        s0 = fast_fma(x0[j], pj, s0);
+        s1 = fast_fma(x1[j], pj, s1);
+        s2 = fast_fma(x2[j], pj, s2);
+        s3 = fast_fma(x3[j], pj, s3);
+        s4 = fast_fma(x4[j], pj, s4);
+        s5 = fast_fma(x5[j], pj, s5);
+        s6 = fast_fma(x6[j], pj, s6);
+        s7 = fast_fma(x7[j], pj, s7);
+        #endif
+    }
+    *d0 = s0; *d1 = s1; *d2 = s2; *d3 = s3;
+    *d4 = s4; *d5 = s5; *d6 = s6; *d7 = s7;
+}
+#endif
+
 static inline void dot_dense_row_4
 (
     const int_t n,
@@ -1181,6 +1293,7 @@ static inline void dot_dense_row_4
         (!defined(__apple_build_version__) && __clang_major__ >= 12) || \
         (defined(__apple_build_version__) && __clang_major__ >= 13))
     #pragma clang fp reassociate(on)
+    #pragma clang fp contract(fast)
     #endif
     real_t s0 = 0., s1 = 0., s2 = 0., s3 = 0.;
     #if defined(_OPENMP) && _OPENMP >= 201307 && !defined(__clang__)
@@ -1188,10 +1301,17 @@ static inline void dot_dense_row_4
     #endif
     for (int_t j = 0; j < n; j++) {
         const real_t pj = p[j];
+        #if defined(__clang__)
         s0 += x0[j] * pj;
         s1 += x1[j] * pj;
         s2 += x2[j] * pj;
         s3 += x3[j] * pj;
+        #else
+        s0 = fast_fma(x0[j], pj, s0);
+        s1 = fast_fma(x1[j], pj, s1);
+        s2 = fast_fma(x2[j], pj, s2);
+        s3 = fast_fma(x3[j], pj, s3);
+        #endif
     }
     *d0 = s0;
     *d1 = s1;
@@ -1210,267 +1330,53 @@ static inline real_t dot_dense_row_1
         (!defined(__apple_build_version__) && __clang_major__ >= 12) || \
         (defined(__apple_build_version__) && __clang_major__ >= 13))
     #pragma clang fp reassociate(on)
+    #pragma clang fp contract(fast)
     #endif
     real_t s0 = 0.;
     #if defined(_OPENMP) && _OPENMP >= 201307 && !defined(__clang__)
     #pragma omp simd reduction(+:s0)
     #endif
-    for (int_t j = 0; j < n; j++)
+    for (int_t j = 0; j < n; j++) {
+        #if defined(__clang__)
         s0 += x0[j] * p[j];
+        #else
+        s0 = fast_fma(x0[j], p[j], s0);
+        #endif
+    }
     return s0;
 }
 
-/* OutputVec += sum_{ix=0}^{nnz-1} (alpha * dot(DenseMat[ixB[ix]], p)) * DenseMat[ixB[ix]] */
-void tgemv_dense_sp_gram
+#if SPARSE_UNROLL_BATCH >= 8
+static inline void syr_dense_row_8
 (
-    int_t k,
-    real_t alpha,
-    const real_t DenseMat[], size_t lda,
-    const int_t ixB[], size_t nnz,
-    const real_t p[],
-    real_t OutputVec[]
+    const int_t k,
+    const real_t a0, const real_t *x0,
+    const real_t a1, const real_t *x1,
+    const real_t a2, const real_t *x2,
+    const real_t a3, const real_t *x3,
+    const real_t a4, const real_t *x4,
+    const real_t a5, const real_t *x5,
+    const real_t a6, const real_t *x6,
+    const real_t a7, const real_t *x7,
+    real_t *restrict A, const size_t lda
 )
 {
-    if (k <= 0 || nnz == 0)
-        return;
-    size_t ix = 0;
-    if (alpha != 1.) {
-        for (; nnz - ix >= 4; ix += 4) {
-            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
-            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
-            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
-            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
-            real_t d0, d1, d2, d3;
-            dot_dense_row_4(k, x0, x1, x2, x3, p, &d0, &d1, &d2, &d3);
-            axpy_dense_row_4(k, alpha*d0, x0, alpha*d1, x1, alpha*d2, x2, alpha*d3, x3, OutputVec);
-        }
-        for (; ix < nnz; ix++) {
-            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
-            axpy_dense_row_1(k, alpha * dot_dense_row_1(k, x0, p), x0, OutputVec);
-        }
-    } else {
-        for (; nnz - ix >= 4; ix += 4) {
-            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
-            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
-            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
-            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
-            real_t d0, d1, d2, d3;
-            dot_dense_row_4(k, x0, x1, x2, x3, p, &d0, &d1, &d2, &d3);
-            axpy_dense_row_4(k, d0, x0, d1, x1, d2, x2, d3, x3, OutputVec);
-        }
-        for (; ix < nnz; ix++) {
-            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
-            axpy_dense_row_1(k, dot_dense_row_1(k, x0, p), x0, OutputVec);
-        }
-    }
-}
-
-/* OutputVec += sum_{ix=0}^{nnz-1} ((weight[ix] + w_shift) * dot(DenseMat[ixB[ix]], p)) * DenseMat[ixB[ix]] */
-void tgemv_dense_sp_gram_weighted
-(
-    int_t k,
-    const real_t weight[], real_t w_shift,
-    const real_t DenseMat[], size_t lda,
-    const int_t ixB[], size_t nnz,
-    const real_t p[],
-    real_t OutputVec[]
-)
-{
-    if (k <= 0 || nnz == 0)
-        return;
-    size_t ix = 0;
-    if (w_shift == 0.) {
-        for (; nnz - ix >= 4; ix += 4) {
-            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
-            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
-            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
-            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
-            real_t d0, d1, d2, d3;
-            dot_dense_row_4(k, x0, x1, x2, x3, p, &d0, &d1, &d2, &d3);
-            axpy_dense_row_4(
-                k,
-                d0 * weight[ix],   x0,
-                d1 * weight[ix+1], x1,
-                d2 * weight[ix+2], x2,
-                d3 * weight[ix+3], x3,
-                OutputVec
-            );
-        }
-        for (; ix < nnz; ix++) {
-            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
-            axpy_dense_row_1(k, dot_dense_row_1(k, x0, p) * weight[ix], x0, OutputVec);
-        }
-    } else {
-        for (; nnz - ix >= 4; ix += 4) {
-            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
-            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
-            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
-            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
-            real_t d0, d1, d2, d3;
-            dot_dense_row_4(k, x0, x1, x2, x3, p, &d0, &d1, &d2, &d3);
-            axpy_dense_row_4(
-                k,
-                d0 * (weight[ix]   + w_shift), x0,
-                d1 * (weight[ix+1] + w_shift), x1,
-                d2 * (weight[ix+2] + w_shift), x2,
-                d3 * (weight[ix+3] + w_shift), x3,
-                OutputVec
-            );
-        }
-        for (; ix < nnz; ix++) {
-            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
-            axpy_dense_row_1(k, dot_dense_row_1(k, x0, p) * (weight[ix] + w_shift), x0, OutputVec);
-        }
-    }
-}
-
-/* OutputVec += sum_{ix=0}^{nnz-1} (alpha * w[ix] * (vec_sp[ix] - dot(DenseMat[ixB[ix]], a_vec))) * DenseMat[ixB[ix]] */
-void tgemv_dense_sp_residual
-(
-    int_t k,
-    real_t alpha,
-    const real_t weight[],
-    const real_t DenseMat[], size_t lda,
-    const int_t ixB[], const real_t vec_sp[], size_t nnz,
-    const real_t a_vec[],
-    real_t OutputVec[]
-)
-{
-    if (k <= 0 || nnz == 0)
-        return;
-    size_t ix = 0;
-    if (weight == NULL) {
-        if (alpha != 1.) {
-            for (; nnz - ix >= 4; ix += 4) {
-                const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
-                const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
-                const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
-                const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
-                real_t d0, d1, d2, d3;
-                dot_dense_row_4(k, x0, x1, x2, x3, a_vec, &d0, &d1, &d2, &d3);
-                axpy_dense_row_4(
-                    k,
-                    alpha * (vec_sp[ix]   - d0), x0,
-                    alpha * (vec_sp[ix+1] - d1), x1,
-                    alpha * (vec_sp[ix+2] - d2), x2,
-                    alpha * (vec_sp[ix+3] - d3), x3,
-                    OutputVec
-                );
-            }
-            for (; ix < nnz; ix++) {
-                const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
-                real_t d0 = dot_dense_row_1(k, x0, a_vec);
-                axpy_dense_row_1(k, alpha * (vec_sp[ix] - d0), x0, OutputVec);
-            }
-        } else {
-            for (; nnz - ix >= 4; ix += 4) {
-                const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
-                const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
-                const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
-                const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
-                real_t d0, d1, d2, d3;
-                dot_dense_row_4(k, x0, x1, x2, x3, a_vec, &d0, &d1, &d2, &d3);
-                axpy_dense_row_4(
-                    k,
-                    vec_sp[ix]   - d0, x0,
-                    vec_sp[ix+1] - d1, x1,
-                    vec_sp[ix+2] - d2, x2,
-                    vec_sp[ix+3] - d3, x3,
-                    OutputVec
-                );
-            }
-            for (; ix < nnz; ix++) {
-                const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
-                real_t d0 = dot_dense_row_1(k, x0, a_vec);
-                axpy_dense_row_1(k, vec_sp[ix] - d0, x0, OutputVec);
-            }
-        }
-    } else {
-        for (; nnz - ix >= 4; ix += 4) {
-            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
-            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
-            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
-            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
-            real_t d0, d1, d2, d3;
-            dot_dense_row_4(k, x0, x1, x2, x3, a_vec, &d0, &d1, &d2, &d3);
-            axpy_dense_row_4(
-                k,
-                alpha * weight[ix]   * (vec_sp[ix]   - d0), x0,
-                alpha * weight[ix+1] * (vec_sp[ix+1] - d1), x1,
-                alpha * weight[ix+2] * (vec_sp[ix+2] - d2), x2,
-                alpha * weight[ix+3] * (vec_sp[ix+3] - d3), x3,
-                OutputVec
-            );
-        }
-        for (; ix < nnz; ix++) {
-            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
-            real_t d0 = dot_dense_row_1(k, x0, a_vec);
-            axpy_dense_row_1(k, alpha * weight[ix] * (vec_sp[ix] - d0), x0, OutputVec);
-        }
-    }
-}
-
-/* OutputVec += sum_{ix=0}^{nnz-1} (-(dot(DenseMat[ixB[ix]], a_vec) - 1) * vec_sp[ix] - dot) * DenseMat[ixB[ix]] */
-void tgemv_dense_sp_implicit_residual
-(
-    int_t k,
-    const real_t DenseMat[], size_t lda,
-    const int_t ixB[], const real_t vec_sp[], size_t nnz,
-    const real_t a_vec[],
-    real_t OutputVec[]
-)
-{
-    if (k <= 0 || nnz == 0)
-        return;
-    size_t ix = 0;
-    for (; nnz - ix >= 4; ix += 4) {
-        const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
-        const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
-        const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
-        const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
-        real_t d0, d1, d2, d3;
-        dot_dense_row_4(k, x0, x1, x2, x3, a_vec, &d0, &d1, &d2, &d3);
-        axpy_dense_row_4(
-            k,
-            -(d0 - 1.) * vec_sp[ix]   - d0, x0,
-            -(d1 - 1.) * vec_sp[ix+1] - d1, x1,
-            -(d2 - 1.) * vec_sp[ix+2] - d2, x2,
-            -(d3 - 1.) * vec_sp[ix+3] - d3, x3,
-            OutputVec
+    for (int_t i = 0; i < k; i++) {
+        axpy_dense_row_8(
+            k - i,
+            a0 * x0[i], x0 + i,
+            a1 * x1[i], x1 + i,
+            a2 * x2[i], x2 + i,
+            a3 * x3[i], x3 + i,
+            a4 * x4[i], x4 + i,
+            a5 * x5[i], x5 + i,
+            a6 * x6[i], x6 + i,
+            a7 * x7[i], x7 + i,
+            A + (size_t)i * lda + (size_t)i
         );
     }
-    for (; ix < nnz; ix++) {
-        const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
-        real_t d0 = dot_dense_row_1(k, x0, a_vec);
-        axpy_dense_row_1(k, -(d0 - 1.) * vec_sp[ix] - d0, x0, OutputVec);
-    }
 }
-
-/* OutputVec += sum_{ix=0}^{nnz-1} (vec_sp[ix] + 1) * DenseMat[ixB[ix]] */
-void tgemv_dense_sp_plus1
-(
-    int_t k,
-    const real_t DenseMat[], size_t lda,
-    const int_t ixB[], const real_t vec_sp[], size_t nnz,
-    real_t OutputVec[]
-)
-{
-    if (k <= 0 || nnz == 0)
-        return;
-    size_t ix = 0;
-    for (; nnz - ix >= 4; ix += 4) {
-        axpy_dense_row_4(
-            k,
-            vec_sp[ix]   + 1., DenseMat + (size_t)ixB[ix]   * lda,
-            vec_sp[ix+1] + 1., DenseMat + (size_t)ixB[ix+1] * lda,
-            vec_sp[ix+2] + 1., DenseMat + (size_t)ixB[ix+2] * lda,
-            vec_sp[ix+3] + 1., DenseMat + (size_t)ixB[ix+3] * lda,
-            OutputVec
-        );
-    }
-    for (; ix < nnz; ix++)
-        axpy_dense_row_1(k, vec_sp[ix] + 1., DenseMat + (size_t)ixB[ix] * lda, OutputVec);
-}
+#endif
 
 static inline void syr_dense_row_4
 (
@@ -1509,6 +1415,544 @@ static inline void syr_dense_row_1
         );
     }
 }
+#endif /* USE_UNROLLED_SPARSE && !NO_UNROLLED_SPARSE */
+
+/* OutputVec += sum_{ix=0}^{nnz-1} (alpha * dot(DenseMat[ixB[ix]], p)) * DenseMat[ixB[ix]] */
+void tgemv_dense_sp_gram
+(
+    int_t k,
+    real_t alpha,
+    const real_t DenseMat[], size_t lda,
+    const int_t ixB[], size_t nnz,
+    const real_t p[],
+    real_t OutputVec[]
+)
+{
+    if (k <= 0 || nnz == 0)
+        return;
+#if defined(USE_UNROLLED_SPARSE) && !defined(NO_UNROLLED_SPARSE)
+    size_t ix = 0;
+    if (alpha != 1.) {
+        #if SPARSE_UNROLL_BATCH >= 8
+        for (; nnz - ix >= 8; ix += 8) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+            const real_t *x4 = DenseMat + (size_t)ixB[ix+4] * lda;
+            const real_t *x5 = DenseMat + (size_t)ixB[ix+5] * lda;
+            const real_t *x6 = DenseMat + (size_t)ixB[ix+6] * lda;
+            const real_t *x7 = DenseMat + (size_t)ixB[ix+7] * lda;
+            real_t d0, d1, d2, d3, d4, d5, d6, d7;
+            dot_dense_row_8(k, x0, x1, x2, x3, x4, x5, x6, x7, p,
+                            &d0, &d1, &d2, &d3, &d4, &d5, &d6, &d7);
+            axpy_dense_row_8(k, alpha*d0, x0, alpha*d1, x1, alpha*d2, x2, alpha*d3, x3,
+                             alpha*d4, x4, alpha*d5, x5, alpha*d6, x6, alpha*d7, x7, OutputVec);
+        }
+        #endif
+        for (; nnz - ix >= 4; ix += 4) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+            real_t d0, d1, d2, d3;
+            dot_dense_row_4(k, x0, x1, x2, x3, p, &d0, &d1, &d2, &d3);
+            axpy_dense_row_4(k, alpha*d0, x0, alpha*d1, x1, alpha*d2, x2, alpha*d3, x3, OutputVec);
+        }
+        for (; ix < nnz; ix++) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+            axpy_dense_row_1(k, alpha * dot_dense_row_1(k, x0, p), x0, OutputVec);
+        }
+    } else {
+        #if SPARSE_UNROLL_BATCH >= 8
+        for (; nnz - ix >= 8; ix += 8) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+            const real_t *x4 = DenseMat + (size_t)ixB[ix+4] * lda;
+            const real_t *x5 = DenseMat + (size_t)ixB[ix+5] * lda;
+            const real_t *x6 = DenseMat + (size_t)ixB[ix+6] * lda;
+            const real_t *x7 = DenseMat + (size_t)ixB[ix+7] * lda;
+            real_t d0, d1, d2, d3, d4, d5, d6, d7;
+            dot_dense_row_8(k, x0, x1, x2, x3, x4, x5, x6, x7, p,
+                            &d0, &d1, &d2, &d3, &d4, &d5, &d6, &d7);
+            axpy_dense_row_8(k, d0, x0, d1, x1, d2, x2, d3, x3,
+                             d4, x4, d5, x5, d6, x6, d7, x7, OutputVec);
+        }
+        #endif
+        for (; nnz - ix >= 4; ix += 4) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+            real_t d0, d1, d2, d3;
+            dot_dense_row_4(k, x0, x1, x2, x3, p, &d0, &d1, &d2, &d3);
+            axpy_dense_row_4(k, d0, x0, d1, x1, d2, x2, d3, x3, OutputVec);
+        }
+        for (; ix < nnz; ix++) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+            axpy_dense_row_1(k, dot_dense_row_1(k, x0, p), x0, OutputVec);
+        }
+    }
+#else
+    real_t coef;
+    if (alpha != 1.) {
+        for (size_t ix = 0; ix < nnz; ix++) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+            coef = cblas_tdot(k, x0, 1, p, 1);
+            cblas_taxpy(k, alpha * coef, x0, 1, OutputVec, 1);
+        }
+    } else {
+        for (size_t ix = 0; ix < nnz; ix++) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+            coef = cblas_tdot(k, x0, 1, p, 1);
+            cblas_taxpy(k, coef, x0, 1, OutputVec, 1);
+        }
+    }
+#endif
+}
+
+/* OutputVec += sum_{ix=0}^{nnz-1} ((weight[ix] + w_shift) * dot(DenseMat[ixB[ix]], p)) * DenseMat[ixB[ix]] */
+void tgemv_dense_sp_gram_weighted
+(
+    int_t k,
+    const real_t weight[], real_t w_shift,
+    const real_t DenseMat[], size_t lda,
+    const int_t ixB[], size_t nnz,
+    const real_t p[],
+    real_t OutputVec[]
+)
+{
+    if (k <= 0 || nnz == 0)
+        return;
+#if defined(USE_UNROLLED_SPARSE) && !defined(NO_UNROLLED_SPARSE)
+    size_t ix = 0;
+    if (w_shift == 0.) {
+        #if SPARSE_UNROLL_BATCH >= 8
+        for (; nnz - ix >= 8; ix += 8) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+            const real_t *x4 = DenseMat + (size_t)ixB[ix+4] * lda;
+            const real_t *x5 = DenseMat + (size_t)ixB[ix+5] * lda;
+            const real_t *x6 = DenseMat + (size_t)ixB[ix+6] * lda;
+            const real_t *x7 = DenseMat + (size_t)ixB[ix+7] * lda;
+            real_t d0, d1, d2, d3, d4, d5, d6, d7;
+            dot_dense_row_8(k, x0, x1, x2, x3, x4, x5, x6, x7, p,
+                            &d0, &d1, &d2, &d3, &d4, &d5, &d6, &d7);
+            axpy_dense_row_8(
+                k,
+                d0 * weight[ix],   x0,
+                d1 * weight[ix+1], x1,
+                d2 * weight[ix+2], x2,
+                d3 * weight[ix+3], x3,
+                d4 * weight[ix+4], x4,
+                d5 * weight[ix+5], x5,
+                d6 * weight[ix+6], x6,
+                d7 * weight[ix+7], x7,
+                OutputVec
+            );
+        }
+        #endif
+        for (; nnz - ix >= 4; ix += 4) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+            real_t d0, d1, d2, d3;
+            dot_dense_row_4(k, x0, x1, x2, x3, p, &d0, &d1, &d2, &d3);
+            axpy_dense_row_4(
+                k,
+                d0 * weight[ix],   x0,
+                d1 * weight[ix+1], x1,
+                d2 * weight[ix+2], x2,
+                d3 * weight[ix+3], x3,
+                OutputVec
+            );
+        }
+        for (; ix < nnz; ix++) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+            axpy_dense_row_1(k, dot_dense_row_1(k, x0, p) * weight[ix], x0, OutputVec);
+        }
+    } else {
+        #if SPARSE_UNROLL_BATCH >= 8
+        for (; nnz - ix >= 8; ix += 8) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+            const real_t *x4 = DenseMat + (size_t)ixB[ix+4] * lda;
+            const real_t *x5 = DenseMat + (size_t)ixB[ix+5] * lda;
+            const real_t *x6 = DenseMat + (size_t)ixB[ix+6] * lda;
+            const real_t *x7 = DenseMat + (size_t)ixB[ix+7] * lda;
+            real_t d0, d1, d2, d3, d4, d5, d6, d7;
+            dot_dense_row_8(k, x0, x1, x2, x3, x4, x5, x6, x7, p,
+                            &d0, &d1, &d2, &d3, &d4, &d5, &d6, &d7);
+            axpy_dense_row_8(
+                k,
+                d0 * (weight[ix]   + w_shift), x0,
+                d1 * (weight[ix+1] + w_shift), x1,
+                d2 * (weight[ix+2] + w_shift), x2,
+                d3 * (weight[ix+3] + w_shift), x3,
+                d4 * (weight[ix+4] + w_shift), x4,
+                d5 * (weight[ix+5] + w_shift), x5,
+                d6 * (weight[ix+6] + w_shift), x6,
+                d7 * (weight[ix+7] + w_shift), x7,
+                OutputVec
+            );
+        }
+        #endif
+        for (; nnz - ix >= 4; ix += 4) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+            real_t d0, d1, d2, d3;
+            dot_dense_row_4(k, x0, x1, x2, x3, p, &d0, &d1, &d2, &d3);
+            axpy_dense_row_4(
+                k,
+                d0 * (weight[ix]   + w_shift), x0,
+                d1 * (weight[ix+1] + w_shift), x1,
+                d2 * (weight[ix+2] + w_shift), x2,
+                d3 * (weight[ix+3] + w_shift), x3,
+                OutputVec
+            );
+        }
+        for (; ix < nnz; ix++) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+            axpy_dense_row_1(k, dot_dense_row_1(k, x0, p) * (weight[ix] + w_shift), x0, OutputVec);
+        }
+    }
+#else
+    real_t coef;
+    if (w_shift == 0.) {
+        for (size_t ix = 0; ix < nnz; ix++) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+            coef = cblas_tdot(k, x0, 1, p, 1);
+            cblas_taxpy(k, coef * weight[ix], x0, 1, OutputVec, 1);
+        }
+    } else {
+        for (size_t ix = 0; ix < nnz; ix++) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+            coef = cblas_tdot(k, x0, 1, p, 1);
+            cblas_taxpy(k, coef * (weight[ix] + w_shift), x0, 1, OutputVec, 1);
+        }
+    }
+#endif
+}
+
+/* OutputVec += sum_{ix=0}^{nnz-1} (alpha * w[ix] * (vec_sp[ix] - dot(DenseMat[ixB[ix]], a_vec))) * DenseMat[ixB[ix]] */
+void tgemv_dense_sp_residual
+(
+    int_t k,
+    real_t alpha,
+    const real_t weight[],
+    const real_t DenseMat[], size_t lda,
+    const int_t ixB[], const real_t vec_sp[], size_t nnz,
+    const real_t a_vec[],
+    real_t OutputVec[]
+)
+{
+    if (k <= 0 || nnz == 0)
+        return;
+#if defined(USE_UNROLLED_SPARSE) && !defined(NO_UNROLLED_SPARSE)
+    size_t ix = 0;
+    if (weight == NULL) {
+        if (alpha != 1.) {
+            #if SPARSE_UNROLL_BATCH >= 8
+            for (; nnz - ix >= 8; ix += 8) {
+                const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+                const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+                const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+                const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+                const real_t *x4 = DenseMat + (size_t)ixB[ix+4] * lda;
+                const real_t *x5 = DenseMat + (size_t)ixB[ix+5] * lda;
+                const real_t *x6 = DenseMat + (size_t)ixB[ix+6] * lda;
+                const real_t *x7 = DenseMat + (size_t)ixB[ix+7] * lda;
+                real_t d0, d1, d2, d3, d4, d5, d6, d7;
+                dot_dense_row_8(k, x0, x1, x2, x3, x4, x5, x6, x7, a_vec,
+                                &d0, &d1, &d2, &d3, &d4, &d5, &d6, &d7);
+                axpy_dense_row_8(
+                    k,
+                    alpha * (vec_sp[ix]   - d0), x0,
+                    alpha * (vec_sp[ix+1] - d1), x1,
+                    alpha * (vec_sp[ix+2] - d2), x2,
+                    alpha * (vec_sp[ix+3] - d3), x3,
+                    alpha * (vec_sp[ix+4] - d4), x4,
+                    alpha * (vec_sp[ix+5] - d5), x5,
+                    alpha * (vec_sp[ix+6] - d6), x6,
+                    alpha * (vec_sp[ix+7] - d7), x7,
+                    OutputVec
+                );
+            }
+            #endif
+            for (; nnz - ix >= 4; ix += 4) {
+                const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+                const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+                const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+                const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+                real_t d0, d1, d2, d3;
+                dot_dense_row_4(k, x0, x1, x2, x3, a_vec, &d0, &d1, &d2, &d3);
+                axpy_dense_row_4(
+                    k,
+                    alpha * (vec_sp[ix]   - d0), x0,
+                    alpha * (vec_sp[ix+1] - d1), x1,
+                    alpha * (vec_sp[ix+2] - d2), x2,
+                    alpha * (vec_sp[ix+3] - d3), x3,
+                    OutputVec
+                );
+            }
+            for (; ix < nnz; ix++) {
+                const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+                real_t d0 = dot_dense_row_1(k, x0, a_vec);
+                axpy_dense_row_1(k, alpha * (vec_sp[ix] - d0), x0, OutputVec);
+            }
+        } else {
+            #if SPARSE_UNROLL_BATCH >= 8
+            for (; nnz - ix >= 8; ix += 8) {
+                const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+                const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+                const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+                const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+                const real_t *x4 = DenseMat + (size_t)ixB[ix+4] * lda;
+                const real_t *x5 = DenseMat + (size_t)ixB[ix+5] * lda;
+                const real_t *x6 = DenseMat + (size_t)ixB[ix+6] * lda;
+                const real_t *x7 = DenseMat + (size_t)ixB[ix+7] * lda;
+                real_t d0, d1, d2, d3, d4, d5, d6, d7;
+                dot_dense_row_8(k, x0, x1, x2, x3, x4, x5, x6, x7, a_vec,
+                                &d0, &d1, &d2, &d3, &d4, &d5, &d6, &d7);
+                axpy_dense_row_8(
+                    k,
+                    vec_sp[ix]   - d0, x0,
+                    vec_sp[ix+1] - d1, x1,
+                    vec_sp[ix+2] - d2, x2,
+                    vec_sp[ix+3] - d3, x3,
+                    vec_sp[ix+4] - d4, x4,
+                    vec_sp[ix+5] - d5, x5,
+                    vec_sp[ix+6] - d6, x6,
+                    vec_sp[ix+7] - d7, x7,
+                    OutputVec
+                );
+            }
+            #endif
+            for (; nnz - ix >= 4; ix += 4) {
+                const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+                const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+                const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+                const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+                real_t d0, d1, d2, d3;
+                dot_dense_row_4(k, x0, x1, x2, x3, a_vec, &d0, &d1, &d2, &d3);
+                axpy_dense_row_4(
+                    k,
+                    vec_sp[ix]   - d0, x0,
+                    vec_sp[ix+1] - d1, x1,
+                    vec_sp[ix+2] - d2, x2,
+                    vec_sp[ix+3] - d3, x3,
+                    OutputVec
+                );
+            }
+            for (; ix < nnz; ix++) {
+                const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+                real_t d0 = dot_dense_row_1(k, x0, a_vec);
+                axpy_dense_row_1(k, vec_sp[ix] - d0, x0, OutputVec);
+            }
+        }
+    } else {
+        #if SPARSE_UNROLL_BATCH >= 8
+        for (; nnz - ix >= 8; ix += 8) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+            const real_t *x4 = DenseMat + (size_t)ixB[ix+4] * lda;
+            const real_t *x5 = DenseMat + (size_t)ixB[ix+5] * lda;
+            const real_t *x6 = DenseMat + (size_t)ixB[ix+6] * lda;
+            const real_t *x7 = DenseMat + (size_t)ixB[ix+7] * lda;
+            real_t d0, d1, d2, d3, d4, d5, d6, d7;
+            dot_dense_row_8(k, x0, x1, x2, x3, x4, x5, x6, x7, a_vec,
+                            &d0, &d1, &d2, &d3, &d4, &d5, &d6, &d7);
+            axpy_dense_row_8(
+                k,
+                alpha * weight[ix]   * (vec_sp[ix]   - d0), x0,
+                alpha * weight[ix+1] * (vec_sp[ix+1] - d1), x1,
+                alpha * weight[ix+2] * (vec_sp[ix+2] - d2), x2,
+                alpha * weight[ix+3] * (vec_sp[ix+3] - d3), x3,
+                alpha * weight[ix+4] * (vec_sp[ix+4] - d4), x4,
+                alpha * weight[ix+5] * (vec_sp[ix+5] - d5), x5,
+                alpha * weight[ix+6] * (vec_sp[ix+6] - d6), x6,
+                alpha * weight[ix+7] * (vec_sp[ix+7] - d7), x7,
+                OutputVec
+            );
+        }
+        #endif
+        for (; nnz - ix >= 4; ix += 4) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+            const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+            const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+            const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+            real_t d0, d1, d2, d3;
+            dot_dense_row_4(k, x0, x1, x2, x3, a_vec, &d0, &d1, &d2, &d3);
+            axpy_dense_row_4(
+                k,
+                alpha * weight[ix]   * (vec_sp[ix]   - d0), x0,
+                alpha * weight[ix+1] * (vec_sp[ix+1] - d1), x1,
+                alpha * weight[ix+2] * (vec_sp[ix+2] - d2), x2,
+                alpha * weight[ix+3] * (vec_sp[ix+3] - d3), x3,
+                OutputVec
+            );
+        }
+        for (; ix < nnz; ix++) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+            real_t d0 = dot_dense_row_1(k, x0, a_vec);
+            axpy_dense_row_1(k, alpha * weight[ix] * (vec_sp[ix] - d0), x0, OutputVec);
+        }
+    }
+#else
+    real_t coef;
+    if (weight == NULL) {
+        if (alpha != 1.) {
+            for (size_t ix = 0; ix < nnz; ix++) {
+                const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+                coef = cblas_tdot(k, x0, 1, a_vec, 1);
+                cblas_taxpy(k, alpha * (vec_sp[ix] - coef), x0, 1, OutputVec, 1);
+            }
+        } else {
+            for (size_t ix = 0; ix < nnz; ix++) {
+                const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+                coef = cblas_tdot(k, x0, 1, a_vec, 1);
+                cblas_taxpy(k, vec_sp[ix] - coef, x0, 1, OutputVec, 1);
+            }
+        }
+    } else {
+        for (size_t ix = 0; ix < nnz; ix++) {
+            const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+            coef = cblas_tdot(k, x0, 1, a_vec, 1);
+            cblas_taxpy(k, alpha * weight[ix] * (vec_sp[ix] - coef), x0, 1, OutputVec, 1);
+        }
+    }
+#endif
+}
+
+/* OutputVec += sum_{ix=0}^{nnz-1} (-(dot(DenseMat[ixB[ix]], a_vec) - 1) * vec_sp[ix] - dot) * DenseMat[ixB[ix]] */
+void tgemv_dense_sp_implicit_residual
+(
+    int_t k,
+    const real_t DenseMat[], size_t lda,
+    const int_t ixB[], const real_t vec_sp[], size_t nnz,
+    const real_t a_vec[],
+    real_t OutputVec[]
+)
+{
+    if (k <= 0 || nnz == 0)
+        return;
+#if defined(USE_UNROLLED_SPARSE) && !defined(NO_UNROLLED_SPARSE)
+    size_t ix = 0;
+    #if SPARSE_UNROLL_BATCH >= 8
+    for (; nnz - ix >= 8; ix += 8) {
+        const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+        const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+        const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+        const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+        const real_t *x4 = DenseMat + (size_t)ixB[ix+4] * lda;
+        const real_t *x5 = DenseMat + (size_t)ixB[ix+5] * lda;
+        const real_t *x6 = DenseMat + (size_t)ixB[ix+6] * lda;
+        const real_t *x7 = DenseMat + (size_t)ixB[ix+7] * lda;
+        real_t d0, d1, d2, d3, d4, d5, d6, d7;
+        dot_dense_row_8(k, x0, x1, x2, x3, x4, x5, x6, x7, a_vec,
+                        &d0, &d1, &d2, &d3, &d4, &d5, &d6, &d7);
+        axpy_dense_row_8(
+            k,
+            -(d0 - 1.) * vec_sp[ix]   - d0, x0,
+            -(d1 - 1.) * vec_sp[ix+1] - d1, x1,
+            -(d2 - 1.) * vec_sp[ix+2] - d2, x2,
+            -(d3 - 1.) * vec_sp[ix+3] - d3, x3,
+            -(d4 - 1.) * vec_sp[ix+4] - d4, x4,
+            -(d5 - 1.) * vec_sp[ix+5] - d5, x5,
+            -(d6 - 1.) * vec_sp[ix+6] - d6, x6,
+            -(d7 - 1.) * vec_sp[ix+7] - d7, x7,
+            OutputVec
+        );
+    }
+    #endif
+    for (; nnz - ix >= 4; ix += 4) {
+        const real_t *x0 = DenseMat + (size_t)ixB[ix]   * lda;
+        const real_t *x1 = DenseMat + (size_t)ixB[ix+1] * lda;
+        const real_t *x2 = DenseMat + (size_t)ixB[ix+2] * lda;
+        const real_t *x3 = DenseMat + (size_t)ixB[ix+3] * lda;
+        real_t d0, d1, d2, d3;
+        dot_dense_row_4(k, x0, x1, x2, x3, a_vec, &d0, &d1, &d2, &d3);
+        axpy_dense_row_4(
+            k,
+            -(d0 - 1.) * vec_sp[ix]   - d0, x0,
+            -(d1 - 1.) * vec_sp[ix+1] - d1, x1,
+            -(d2 - 1.) * vec_sp[ix+2] - d2, x2,
+            -(d3 - 1.) * vec_sp[ix+3] - d3, x3,
+            OutputVec
+        );
+    }
+    for (; ix < nnz; ix++) {
+        const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+        real_t d0 = dot_dense_row_1(k, x0, a_vec);
+        axpy_dense_row_1(k, -(d0 - 1.) * vec_sp[ix] - d0, x0, OutputVec);
+    }
+#else
+    real_t coef;
+    for (size_t ix = 0; ix < nnz; ix++) {
+        const real_t *x0 = DenseMat + (size_t)ixB[ix] * lda;
+        coef = cblas_tdot(k, x0, 1, a_vec, 1);
+        cblas_taxpy(k, -(coef - 1.) * vec_sp[ix] - coef, x0, 1, OutputVec, 1);
+    }
+#endif
+}
+
+/* OutputVec += sum_{ix=0}^{nnz-1} (vec_sp[ix] + 1) * DenseMat[ixB[ix]] */
+void tgemv_dense_sp_plus1
+(
+    int_t k,
+    const real_t DenseMat[], size_t lda,
+    const int_t ixB[], const real_t vec_sp[], size_t nnz,
+    real_t OutputVec[]
+)
+{
+    if (k <= 0 || nnz == 0)
+        return;
+#if defined(USE_UNROLLED_SPARSE) && !defined(NO_UNROLLED_SPARSE)
+    size_t ix = 0;
+    #if SPARSE_UNROLL_BATCH >= 8
+    for (; nnz - ix >= 8; ix += 8) {
+        axpy_dense_row_8(
+            k,
+            vec_sp[ix]   + 1., DenseMat + (size_t)ixB[ix]   * lda,
+            vec_sp[ix+1] + 1., DenseMat + (size_t)ixB[ix+1] * lda,
+            vec_sp[ix+2] + 1., DenseMat + (size_t)ixB[ix+2] * lda,
+            vec_sp[ix+3] + 1., DenseMat + (size_t)ixB[ix+3] * lda,
+            vec_sp[ix+4] + 1., DenseMat + (size_t)ixB[ix+4] * lda,
+            vec_sp[ix+5] + 1., DenseMat + (size_t)ixB[ix+5] * lda,
+            vec_sp[ix+6] + 1., DenseMat + (size_t)ixB[ix+6] * lda,
+            vec_sp[ix+7] + 1., DenseMat + (size_t)ixB[ix+7] * lda,
+            OutputVec
+        );
+    }
+    #endif
+    for (; nnz - ix >= 4; ix += 4) {
+        axpy_dense_row_4(
+            k,
+            vec_sp[ix]   + 1., DenseMat + (size_t)ixB[ix]   * lda,
+            vec_sp[ix+1] + 1., DenseMat + (size_t)ixB[ix+1] * lda,
+            vec_sp[ix+2] + 1., DenseMat + (size_t)ixB[ix+2] * lda,
+            vec_sp[ix+3] + 1., DenseMat + (size_t)ixB[ix+3] * lda,
+            OutputVec
+        );
+    }
+    for (; ix < nnz; ix++)
+        axpy_dense_row_1(k, vec_sp[ix] + 1., DenseMat + (size_t)ixB[ix] * lda, OutputVec);
+#else
+    for (size_t ix = 0; ix < nnz; ix++)
+        cblas_taxpy(k, vec_sp[ix] + 1., DenseMat + (size_t)ixB[ix] * lda, 1, OutputVec, 1);
+#endif
+}
 
 /* Upper triangle A += sum_{ix=0}^{nnz-1} w_ix * x_ix * x_ix^T */
 void tsyr_dense_sp
@@ -1523,8 +1967,25 @@ void tsyr_dense_sp
 {
     if (k <= 0 || nnz == 0)
         return;
+#if defined(USE_UNROLLED_SPARSE) && !defined(NO_UNROLLED_SPARSE)
     size_t ix = 0;
     if (weight == NULL) {
+        #if SPARSE_UNROLL_BATCH >= 8
+        for (; nnz - ix >= 8; ix += 8) {
+            syr_dense_row_8(
+                k,
+                alpha, DenseMat + (size_t)ixB[ix]   * ldb,
+                alpha, DenseMat + (size_t)ixB[ix+1] * ldb,
+                alpha, DenseMat + (size_t)ixB[ix+2] * ldb,
+                alpha, DenseMat + (size_t)ixB[ix+3] * ldb,
+                alpha, DenseMat + (size_t)ixB[ix+4] * ldb,
+                alpha, DenseMat + (size_t)ixB[ix+5] * ldb,
+                alpha, DenseMat + (size_t)ixB[ix+6] * ldb,
+                alpha, DenseMat + (size_t)ixB[ix+7] * ldb,
+                A, lda
+            );
+        }
+        #endif
         for (; nnz - ix >= 4; ix += 4) {
             syr_dense_row_4(
                 k,
@@ -1538,6 +1999,22 @@ void tsyr_dense_sp
         for (; ix < nnz; ix++)
             syr_dense_row_1(k, alpha, DenseMat + (size_t)ixB[ix] * ldb, A, lda);
     } else if (w_shift == 0.) {
+        #if SPARSE_UNROLL_BATCH >= 8
+        for (; nnz - ix >= 8; ix += 8) {
+            syr_dense_row_8(
+                k,
+                alpha * weight[ix],   DenseMat + (size_t)ixB[ix]   * ldb,
+                alpha * weight[ix+1], DenseMat + (size_t)ixB[ix+1] * ldb,
+                alpha * weight[ix+2], DenseMat + (size_t)ixB[ix+2] * ldb,
+                alpha * weight[ix+3], DenseMat + (size_t)ixB[ix+3] * ldb,
+                alpha * weight[ix+4], DenseMat + (size_t)ixB[ix+4] * ldb,
+                alpha * weight[ix+5], DenseMat + (size_t)ixB[ix+5] * ldb,
+                alpha * weight[ix+6], DenseMat + (size_t)ixB[ix+6] * ldb,
+                alpha * weight[ix+7], DenseMat + (size_t)ixB[ix+7] * ldb,
+                A, lda
+            );
+        }
+        #endif
         for (; nnz - ix >= 4; ix += 4) {
             syr_dense_row_4(
                 k,
@@ -1551,6 +2028,22 @@ void tsyr_dense_sp
         for (; ix < nnz; ix++)
             syr_dense_row_1(k, alpha * weight[ix], DenseMat + (size_t)ixB[ix] * ldb, A, lda);
     } else {
+        #if SPARSE_UNROLL_BATCH >= 8
+        for (; nnz - ix >= 8; ix += 8) {
+            syr_dense_row_8(
+                k,
+                alpha * (weight[ix]   + w_shift), DenseMat + (size_t)ixB[ix]   * ldb,
+                alpha * (weight[ix+1] + w_shift), DenseMat + (size_t)ixB[ix+1] * ldb,
+                alpha * (weight[ix+2] + w_shift), DenseMat + (size_t)ixB[ix+2] * ldb,
+                alpha * (weight[ix+3] + w_shift), DenseMat + (size_t)ixB[ix+3] * ldb,
+                alpha * (weight[ix+4] + w_shift), DenseMat + (size_t)ixB[ix+4] * ldb,
+                alpha * (weight[ix+5] + w_shift), DenseMat + (size_t)ixB[ix+5] * ldb,
+                alpha * (weight[ix+6] + w_shift), DenseMat + (size_t)ixB[ix+6] * ldb,
+                alpha * (weight[ix+7] + w_shift), DenseMat + (size_t)ixB[ix+7] * ldb,
+                A, lda
+            );
+        }
+        #endif
         for (; nnz - ix >= 4; ix += 4) {
             syr_dense_row_4(
                 k,
@@ -1564,6 +2057,19 @@ void tsyr_dense_sp
         for (; ix < nnz; ix++)
             syr_dense_row_1(k, alpha * (weight[ix] + w_shift), DenseMat + (size_t)ixB[ix] * ldb, A, lda);
     }
+#else
+    for (size_t ix = 0; ix < nnz; ix++) {
+        real_t w = (weight == NULL)
+            ? alpha
+            : ((w_shift == 0.) ? alpha * weight[ix] : alpha * (weight[ix] + w_shift));
+        #ifdef AVOID_BLAS_SYR
+        custom_syr(k, w, DenseMat + (size_t)ixB[ix] * ldb, A, (int_t)lda);
+        #else
+        cblas_tsyr(CblasRowMajor, CblasUpper, k, w,
+                   DenseMat + (size_t)ixB[ix] * ldb, 1, A, (int_t)lda);
+        #endif
+    }
+#endif
 }
 
 /* X <- alpha*A*B + X | A(m,k) is sparse CSR, B(k,n) is dense */
@@ -1592,8 +2098,25 @@ void tgemm_sp_dense
                 private(row_ptr)
         for (size_t_for row = 0; row < (size_t)m; row++) {
             row_ptr = OutputMat + row*ldc;
+            #if defined(USE_UNROLLED_SPARSE) && !defined(NO_UNROLLED_SPARSE)
             size_t col = indptr[row];
             size_t end = indptr[row+1];
+            #if SPARSE_UNROLL_BATCH >= 8
+            for (; end - col >= 8; col += 8) {
+                axpy_dense_row_8(
+                    n,
+                    alpha*values[col],     DenseMat + (size_t)indices[col]*ldb,
+                    alpha*values[col+1],   DenseMat + (size_t)indices[col+1]*ldb,
+                    alpha*values[col+2],   DenseMat + (size_t)indices[col+2]*ldb,
+                    alpha*values[col+3],   DenseMat + (size_t)indices[col+3]*ldb,
+                    alpha*values[col+4],   DenseMat + (size_t)indices[col+4]*ldb,
+                    alpha*values[col+5],   DenseMat + (size_t)indices[col+5]*ldb,
+                    alpha*values[col+6],   DenseMat + (size_t)indices[col+6]*ldb,
+                    alpha*values[col+7],   DenseMat + (size_t)indices[col+7]*ldb,
+                    row_ptr
+                );
+            }
+            #endif
             for (; end - col >= 4; col += 4) {
                 axpy_dense_row_4(
                     n,
@@ -1606,6 +2129,10 @@ void tgemm_sp_dense
             }
             for (; col < end; col++)
                 axpy_dense_row_1(n, alpha*values[col], DenseMat + (size_t)indices[col]*ldb, row_ptr);
+            #else
+            for (size_t col = indptr[row]; col < indptr[row+1]; col++)
+                cblas_taxpy(n, alpha*values[col], DenseMat + (size_t)indices[col]*ldb, 1, row_ptr, 1);
+            #endif
         }
     else
         #pragma omp parallel for schedule(guided) num_threads(nthreads) \
@@ -1613,8 +2140,25 @@ void tgemm_sp_dense
                 private(row_ptr)
         for (size_t_for row = 0; row < (size_t)m; row++) {
             row_ptr = OutputMat + row*ldc;
+            #if defined(USE_UNROLLED_SPARSE) && !defined(NO_UNROLLED_SPARSE)
             size_t col = indptr[row];
             size_t end = indptr[row+1];
+            #if SPARSE_UNROLL_BATCH >= 8
+            for (; end - col >= 8; col += 8) {
+                axpy_dense_row_8(
+                    n,
+                    values[col],     DenseMat + (size_t)indices[col]*ldb,
+                    values[col+1],   DenseMat + (size_t)indices[col+1]*ldb,
+                    values[col+2],   DenseMat + (size_t)indices[col+2]*ldb,
+                    values[col+3],   DenseMat + (size_t)indices[col+3]*ldb,
+                    values[col+4],   DenseMat + (size_t)indices[col+4]*ldb,
+                    values[col+5],   DenseMat + (size_t)indices[col+5]*ldb,
+                    values[col+6],   DenseMat + (size_t)indices[col+6]*ldb,
+                    values[col+7],   DenseMat + (size_t)indices[col+7]*ldb,
+                    row_ptr
+                );
+            }
+            #endif
             for (; end - col >= 4; col += 4) {
                 axpy_dense_row_4(
                     n,
@@ -1627,6 +2171,10 @@ void tgemm_sp_dense
             }
             for (; col < end; col++)
                 axpy_dense_row_1(n, values[col], DenseMat + (size_t)indices[col]*ldb, row_ptr);
+            #else
+            for (size_t col = indptr[row]; col < indptr[row+1]; col++)
+                cblas_taxpy(n, values[col], DenseMat + (size_t)indices[col]*ldb, 1, row_ptr, 1);
+            #endif
         }
 }
 
@@ -1641,8 +2189,25 @@ void tgemv_dense_sp
 {
     if (n <= 0 || nnz == 0)
         return;
+#if defined(USE_UNROLLED_SPARSE) && !defined(NO_UNROLLED_SPARSE)
     size_t ix = 0;
     if (alpha != 1.) {
+        #if SPARSE_UNROLL_BATCH >= 8
+        for (; nnz - ix >= 8; ix += 8) {
+            axpy_dense_row_8(
+                n,
+                alpha*vec_sp[ix],   DenseMat + (size_t)ixB[ix]*lda,
+                alpha*vec_sp[ix+1], DenseMat + (size_t)ixB[ix+1]*lda,
+                alpha*vec_sp[ix+2], DenseMat + (size_t)ixB[ix+2]*lda,
+                alpha*vec_sp[ix+3], DenseMat + (size_t)ixB[ix+3]*lda,
+                alpha*vec_sp[ix+4], DenseMat + (size_t)ixB[ix+4]*lda,
+                alpha*vec_sp[ix+5], DenseMat + (size_t)ixB[ix+5]*lda,
+                alpha*vec_sp[ix+6], DenseMat + (size_t)ixB[ix+6]*lda,
+                alpha*vec_sp[ix+7], DenseMat + (size_t)ixB[ix+7]*lda,
+                OutputVec
+            );
+        }
+        #endif
         for (; nnz - ix >= 4; ix += 4) {
             axpy_dense_row_4(
                 n,
@@ -1656,6 +2221,22 @@ void tgemv_dense_sp
         for (; ix < nnz; ix++)
             axpy_dense_row_1(n, alpha*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, OutputVec);
     } else {
+        #if SPARSE_UNROLL_BATCH >= 8
+        for (; nnz - ix >= 8; ix += 8) {
+            axpy_dense_row_8(
+                n,
+                vec_sp[ix],   DenseMat + (size_t)ixB[ix]*lda,
+                vec_sp[ix+1], DenseMat + (size_t)ixB[ix+1]*lda,
+                vec_sp[ix+2], DenseMat + (size_t)ixB[ix+2]*lda,
+                vec_sp[ix+3], DenseMat + (size_t)ixB[ix+3]*lda,
+                vec_sp[ix+4], DenseMat + (size_t)ixB[ix+4]*lda,
+                vec_sp[ix+5], DenseMat + (size_t)ixB[ix+5]*lda,
+                vec_sp[ix+6], DenseMat + (size_t)ixB[ix+6]*lda,
+                vec_sp[ix+7], DenseMat + (size_t)ixB[ix+7]*lda,
+                OutputVec
+            );
+        }
+        #endif
         for (; nnz - ix >= 4; ix += 4) {
             axpy_dense_row_4(
                 n,
@@ -1669,6 +2250,14 @@ void tgemv_dense_sp
         for (; ix < nnz; ix++)
             axpy_dense_row_1(n, vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, OutputVec);
     }
+#else
+    if (alpha != 1.)
+        for (size_t ix = 0; ix < nnz; ix++)
+            cblas_taxpy(n, alpha*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
+    else
+        for (size_t ix = 0; ix < nnz; ix++)
+            cblas_taxpy(n, vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
+#endif
 }
 
 /* Same but with an array of weights */
@@ -1682,7 +2271,24 @@ void tgemv_dense_sp_weighted
 {
     if (n <= 0 || nnz == 0)
         return;
+#if defined(USE_UNROLLED_SPARSE) && !defined(NO_UNROLLED_SPARSE)
     size_t ix = 0;
+    #if SPARSE_UNROLL_BATCH >= 8
+    for (; nnz - ix >= 8; ix += 8) {
+        axpy_dense_row_8(
+            n,
+            alpha[ix]*vec_sp[ix],     DenseMat + (size_t)ixB[ix]*lda,
+            alpha[ix+1]*vec_sp[ix+1], DenseMat + (size_t)ixB[ix+1]*lda,
+            alpha[ix+2]*vec_sp[ix+2], DenseMat + (size_t)ixB[ix+2]*lda,
+            alpha[ix+3]*vec_sp[ix+3], DenseMat + (size_t)ixB[ix+3]*lda,
+            alpha[ix+4]*vec_sp[ix+4], DenseMat + (size_t)ixB[ix+4]*lda,
+            alpha[ix+5]*vec_sp[ix+5], DenseMat + (size_t)ixB[ix+5]*lda,
+            alpha[ix+6]*vec_sp[ix+6], DenseMat + (size_t)ixB[ix+6]*lda,
+            alpha[ix+7]*vec_sp[ix+7], DenseMat + (size_t)ixB[ix+7]*lda,
+            OutputVec
+        );
+    }
+    #endif
     for (; nnz - ix >= 4; ix += 4) {
         axpy_dense_row_4(
             n,
@@ -1695,6 +2301,10 @@ void tgemv_dense_sp_weighted
     }
     for (; ix < nnz; ix++)
         axpy_dense_row_1(n, alpha[ix]*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, OutputVec);
+#else
+    for (size_t ix = 0; ix < nnz; ix++)
+        cblas_taxpy(n, alpha[ix]*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
+#endif
 }
 
 /* Same, but with both array of weights and scalar weight */
@@ -1708,7 +2318,24 @@ void tgemv_dense_sp_weighted2
 {
     if (n <= 0 || nnz == 0)
         return;
+#if defined(USE_UNROLLED_SPARSE) && !defined(NO_UNROLLED_SPARSE)
     size_t ix = 0;
+    #if SPARSE_UNROLL_BATCH >= 8
+    for (; nnz - ix >= 8; ix += 8) {
+        axpy_dense_row_8(
+            n,
+            alpha2*alpha[ix]*vec_sp[ix],     DenseMat + (size_t)ixB[ix]*lda,
+            alpha2*alpha[ix+1]*vec_sp[ix+1], DenseMat + (size_t)ixB[ix+1]*lda,
+            alpha2*alpha[ix+2]*vec_sp[ix+2], DenseMat + (size_t)ixB[ix+2]*lda,
+            alpha2*alpha[ix+3]*vec_sp[ix+3], DenseMat + (size_t)ixB[ix+3]*lda,
+            alpha2*alpha[ix+4]*vec_sp[ix+4], DenseMat + (size_t)ixB[ix+4]*lda,
+            alpha2*alpha[ix+5]*vec_sp[ix+5], DenseMat + (size_t)ixB[ix+5]*lda,
+            alpha2*alpha[ix+6]*vec_sp[ix+6], DenseMat + (size_t)ixB[ix+6]*lda,
+            alpha2*alpha[ix+7]*vec_sp[ix+7], DenseMat + (size_t)ixB[ix+7]*lda,
+            OutputVec
+        );
+    }
+    #endif
     for (; nnz - ix >= 4; ix += 4) {
         axpy_dense_row_4(
             n,
@@ -1721,6 +2348,10 @@ void tgemv_dense_sp_weighted2
     }
     for (; ix < nnz; ix++)
         axpy_dense_row_1(n, alpha2*alpha[ix]*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, OutputVec);
+#else
+    for (size_t ix = 0; ix < nnz; ix++)
+        cblas_taxpy(n, alpha2*alpha[ix]*vec_sp[ix], DenseMat + (size_t)ixB[ix]*lda, 1, OutputVec, 1);
+#endif
 }
 
 void tgemv_dense_sp_notrans
@@ -2237,7 +2868,17 @@ double compensated_sum_product(real_t *restrict arr1, real_t *restrict arr2, siz
 /* https://github.com/xianyi/OpenBLAS/issues/3237 */
 void custom_syr(const int_t n, const real_t alpha, const real_t *restrict x, real_t *restrict A, const int_t lda)
 {
-    syr_dense_row_1(n, alpha, x, A, (size_t)lda);
+    real_t temp;
+    real_t *restrict Arow;
+    for (int_t i = 0; i < n; i++) {
+        temp = alpha * x[i];
+        Arow = A + (size_t)i * (size_t)lda;
+        #if defined(_OPENMP) && _OPENMP >= 201307
+        #pragma omp simd
+        #endif
+        for (int_t j = i; j < n; j++)
+            Arow[j] = fast_fma(temp, x[j], Arow[j]);
+    }
 }
 #endif
 
